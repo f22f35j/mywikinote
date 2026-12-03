@@ -177,30 +177,31 @@
     .editor-topbar-group {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       flex-wrap: wrap;
     }
     .editor-btn {
       background: #fff;
       border: 1px solid #d1d5db;
       color: #374151;
-      padding: 6px 10px;
+      padding: 6px 9px;
       border-radius: 5px;
       font-size: 13px;
       cursor: pointer;
       white-space: nowrap;
       touch-action: manipulation;
     }
-    .editor-btn:hover, .editor-btn:active { background: #f3f4f6; }
+    .editor-btn:hover:not(:disabled), .editor-btn:active:not(:disabled) { background: #f3f4f6; }
+    .editor-btn:disabled { opacity: 0.38; cursor: default; }
     .editor-btn.accent {
       background: #eff6ff;
       border-color: #93c5fd;
       color: #1d4ed8;
       font-weight: 600;
     }
-    .editor-btn.accent:hover, .editor-btn.accent:active { background: #dbeafe; }
+    .editor-btn.accent:hover:not(:disabled), .editor-btn.accent:active:not(:disabled) { background: #dbeafe; }
     .editor-btn.danger { color: #dc2626; border-color: #fca5a5; }
-    .editor-btn.danger:hover, .editor-btn.danger:active { background: #fef2f2; }
+    .editor-btn.danger:hover:not(:disabled), .editor-btn.danger:active:not(:disabled) { background: #fef2f2; }
 
     .editor-main-layout {
       display: flex;
@@ -483,7 +484,14 @@
       color: #f3f4f6;
       box-shadow: 0 10px 30px rgba(0,0,0,0.5);
     }
-    .modal-title { font-size: 15.5px; font-weight: 700; margin-bottom: 12px; }
+    .modal-title { font-size: 15.5px; font-weight: 700; margin-bottom: 10px; }
+    .modal-desc {
+      font-size: 13.5px;
+      color: #d1d5db;
+      line-height: 1.55;
+      margin-bottom: 16px;
+      word-break: keep-all;
+    }
     .modal-input {
       width: 100%;
       background: #191919;
@@ -570,6 +578,8 @@
         <button type="button" class="editor-btn" id="btnHistoryBack" style="display:none;">◀ 이전</button>
       </div>
       <div class="editor-topbar-group">
+        <button type="button" class="editor-btn" id="btnUndo" title="실행 되돌리기 (Ctrl+Z)" disabled>↶</button>
+        <button type="button" class="editor-btn" id="btnRedo" title="다시 앞으로 가기 (Ctrl+Y)" disabled>↷</button>
         <button type="button" class="editor-btn accent" id="btnToolbarFootnote">+ 각주</button>
         <button type="button" class="editor-btn accent" id="btnToolbarPage">+ 페이지</button>
         <button type="button" class="editor-btn danger" id="btnDeleteCurrentNote">삭제</button>
@@ -661,7 +671,129 @@
     let lastValidRange = null;
     let targetLinkEl = null;
 
+    // 실행 되돌리기(Undo) / 다시 앞으로 가기(Redo) 스택 및 타이머
+    let undoStack = [];
+    let redoStack = [];
+    let lastCommittedSnap = null;
+    let typingSnapTimer = null;
+
     const isTouchDevice = () => ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
+
+    function cloneFootnotes(fns) {
+      return (fns || []).map(f => ({ id: f.id, text: f.text }));
+    }
+
+    function takeNoteSnapshot(note) {
+      if (!note) return null;
+      return {
+        html: note.html || '',
+        footnotes: cloneFootnotes(note.footnotes)
+      };
+    }
+
+    function isSameSnapshot(a, b) {
+      if (!a || !b) return false;
+      return a.html === b.html && JSON.stringify(a.footnotes) === JSON.stringify(b.footnotes);
+    }
+
+    function updateUndoRedoButtons() {
+      document.getElementById('btnUndo').disabled = undoStack.length === 0;
+      document.getElementById('btnRedo').disabled = redoStack.length === 0;
+    }
+
+    function initUndoHistoryForNote(note) {
+      clearTimeout(typingSnapTimer);
+      undoStack = [];
+      redoStack = [];
+      lastCommittedSnap = takeNoteSnapshot(note);
+      updateUndoRedoButtons();
+    }
+
+    // 즉시 스냅샷 기록 (링크 생성, 각주 추가/삭제 등 이산 작업 직후 호출)
+    function commitImmediateSnapshot() {
+      clearTimeout(typingSnapTimer);
+      const note = state.items.find(i => i.id === activeNoteId);
+      if (!note) return;
+      const curSnap = takeNoteSnapshot(note);
+      if (lastCommittedSnap && !isSameSnapshot(lastCommittedSnap, curSnap)) {
+        undoStack.push(lastCommittedSnap);
+        if (undoStack.length > 50) undoStack.shift();
+        redoStack = [];
+        lastCommittedSnap = curSnap;
+        updateUndoRedoButtons();
+      }
+    }
+
+    // 타이핑 중 스냅샷 디바운스 기록
+    function scheduleTypingSnapshot() {
+      clearTimeout(typingSnapTimer);
+      typingSnapTimer = setTimeout(() => {
+        commitImmediateSnapshot();
+      }, 450);
+    }
+
+    function applyNoteSnapshot(snap) {
+      const note = state.items.find(i => i.id === activeNoteId);
+      if (!note || !snap) return;
+
+      note.html = snap.html;
+      note.footnotes = cloneFootnotes(snap.footnotes);
+      note.updatedAt = Date.now();
+
+      const contentEl = document.getElementById('noteContent');
+      contentEl.innerHTML = note.html;
+
+      // 삭제된 대상 노트를 가리키는 링크가 복원될 경우 안전하게 정리
+      contentEl.querySelectorAll('.wiki-link').forEach(link => {
+        const target = state.items.find(i => i.id === link.dataset.targetId);
+        if (!target) {
+          link.replaceWith(document.createTextNode(link.textContent));
+        } else {
+          link.className = 'wiki-link ' + (isNoteFilled(target) ? 'blue' : 'red');
+        }
+      });
+      note.html = contentEl.innerHTML;
+
+      lastValidRange = null;
+      persist();
+      renderFootnotes(note);
+      renderEditorSidebar();
+      updateUndoRedoButtons();
+    }
+
+    function performUndo() {
+      clearTimeout(typingSnapTimer);
+      const note = state.items.find(i => i.id === activeNoteId);
+      if (!note) return;
+
+      // 아직 커밋되지 않은 최신 타이핑 상태가 있다면 먼저 현재 상태를 redoStack에 넣음
+      const currentLiveSnap = takeNoteSnapshot(note);
+      if (lastCommittedSnap && !isSameSnapshot(lastCommittedSnap, currentLiveSnap)) {
+        redoStack.push(currentLiveSnap);
+        lastCommittedSnap = takeNoteSnapshot(lastCommittedSnap);
+        applyNoteSnapshot(lastCommittedSnap);
+        return;
+      }
+
+      if (undoStack.length === 0) return;
+      redoStack.push(currentLiveSnap);
+      const prevSnap = undoStack.pop();
+      lastCommittedSnap = takeNoteSnapshot(prevSnap);
+      applyNoteSnapshot(prevSnap);
+    }
+
+    function performRedo() {
+      clearTimeout(typingSnapTimer);
+      if (redoStack.length === 0) return;
+      const note = state.items.find(i => i.id === activeNoteId);
+      if (!note) return;
+
+      const currentLiveSnap = takeNoteSnapshot(note);
+      undoStack.push(currentLiveSnap);
+      const nextSnap = redoStack.pop();
+      lastCommittedSnap = takeNoteSnapshot(nextSnap);
+      applyNoteSnapshot(nextSnap);
+    }
 
     async function initStorage() {
       try {
@@ -889,6 +1021,23 @@
       renderExplorer();
     }
 
+    function buildDeleteConfirmMessage(ids) {
+      const targetList = ids.map(id => state.items.find(i => i.id === id)).filter(Boolean);
+      if (targetList.length === 0) return '선택한 항목을 삭제하시겠습니까?';
+
+      const hasFolder = targetList.some(i => i.type === 'folder');
+      if (targetList.length === 1) {
+        const item = targetList[0];
+        if (item.type === 'folder') {
+          return `'${item.name}' 폴더를 삭제하시겠습니까?\n폴더 안에 있는 모든 하위 폴더와 페이지도 함께 영구 삭제됩니다.`;
+        } else {
+          return `'${item.name}' 페이지를 삭제하시겠습니까?\n삭제하면 다른 문서에 연결된 링크는 일반 텍스트로 바뀝니다.`;
+        }
+      }
+      return `선택한 ${targetList.length}개 항목을 삭제하시겠습니까?\n` +
+        (hasFolder ? '포함된 폴더 안의 모든 하위 페이지도 함께 영구 삭제됩니다.' : '삭제된 페이지는 복구할 수 없습니다.');
+    }
+
     function deleteItems(ids) {
       const toDelete = new Set();
       function collect(id) {
@@ -945,19 +1094,22 @@
         delBtn.textContent = '×';
         delBtn.onclick = e => {
           e.stopPropagation();
-          const wasActive = (n.id === activeNoteId);
-          deleteItems([n.id]);
-          if (wasActive) {
-            const remaining = state.items.filter(i => i.type === 'note' && i.parentId === currentNote.parentId);
-            if (remaining.length > 0) {
-              openNote(remaining[0].id, false);
+          openConfirmModal('페이지 삭제', buildDeleteConfirmMessage([n.id]), () => {
+            const wasActive = (n.id === activeNoteId);
+            const parentFolderId = currentNote.parentId;
+            deleteItems([n.id]);
+            if (wasActive) {
+              const remaining = state.items.filter(i => i.type === 'note' && i.parentId === parentFolderId);
+              if (remaining.length > 0) {
+                openNote(remaining[0].id, false);
+              } else {
+                activeNoteId = null;
+                renderExplorer();
+              }
             } else {
-              activeNoteId = null;
-              renderExplorer();
+              openNote(activeNoteId, false);
             }
-          } else {
-            openNote(activeNoteId, false);
-          }
+          });
         };
 
         tab.appendChild(left);
@@ -981,7 +1133,8 @@
       const note = state.items.find(i => i.id === noteId && i.type === 'note');
       if (!note) return;
 
-      if (pushHistory && activeNoteId && activeNoteId !== noteId) {
+      const isNoteChanged = activeNoteId !== noteId;
+      if (pushHistory && activeNoteId && isNoteChanged) {
         noteHistory.push(activeNoteId);
       }
       activeNoteId = noteId;
@@ -1003,6 +1156,11 @@
           link.className = 'wiki-link ' + (isNoteFilled(target) ? 'blue' : 'red');
         }
       });
+      note.html = contentEl.innerHTML;
+
+      if (isNoteChanged) {
+        initUndoHistoryForNote(note);
+      }
 
       renderFootnotes(note);
       renderEditorSidebar();
@@ -1056,8 +1214,13 @@
         row.querySelector('.fn-input').oninput = e => {
           fn.text = e.target.value;
           persist();
+          scheduleTypingSnapshot();
         };
-        row.querySelector('.fn-del').onclick = () => deleteFootnote(idx);
+        row.querySelector('.fn-del').onclick = () => {
+          openConfirmModal('각주 삭제', `[${idx + 1}]번 각주를 삭제하시겠습니까?`, () => {
+            deleteFootnote(idx);
+          });
+        };
         list.appendChild(row);
       });
     }
@@ -1077,6 +1240,7 @@
         if (ref) ref.textContent = `[${i + 1}]`;
       });
       saveCurrentNote();
+      commitImmediateSnapshot();
       renderFootnotes(note);
     }
 
@@ -1093,7 +1257,6 @@
       return range.cloneRange();
     }
 
-    // 모바일에서 버튼 터치 시 선택 영역이 풀리는 현상 방지를 위해 실시간 선택 범위 백업
     document.addEventListener('selectionchange', () => {
       const r = captureCurrentSelection();
       if (r) lastValidRange = r;
@@ -1120,6 +1283,7 @@
       lastValidRange = null;
       window.getSelection().removeAllRanges();
       saveCurrentNote();
+      commitImmediateSnapshot();
       renderFootnotes(note);
       const inputs = document.querySelectorAll('.fn-input');
       if (inputs.length) inputs[inputs.length - 1].focus();
@@ -1155,13 +1319,28 @@
       lastValidRange = null;
       window.getSelection().removeAllRanges();
       saveCurrentNote();
+      commitImmediateSnapshot();
     }
 
     noteContentEl.oninput = () => {
       lastValidRange = null;
       saveCurrentNote();
+      scheduleTypingSnapshot();
     };
     document.getElementById('noteTitleInput').oninput = saveCurrentNote;
+
+    // 키보드 단축키 Ctrl+Z / Ctrl+Y 지원
+    noteContentEl.onkeydown = e => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (e.key.toLowerCase() === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          performUndo();
+        } else if (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey)) {
+          e.preventDefault();
+          performRedo();
+        }
+      }
+    };
 
     noteContentEl.onpaste = e => {
       e.preventDefault();
@@ -1206,11 +1385,15 @@
       if (e.target.closest('.fn-ref')) tooltipEl.style.display = 'none';
     };
 
-    // 상단 툴바 [+ 각주] / [+ 페이지] 버튼 (표준 onclick으로 모바일 터치 100% 호환)
+    // 실행 되돌리기 / 다시 앞으로 가기 버튼
+    document.getElementById('btnUndo').onclick = performUndo;
+    document.getElementById('btnRedo').onclick = performRedo;
+
+    // 상단 툴바 [+ 각주] / [+ 페이지] 버튼
     document.getElementById('btnToolbarFootnote').onclick = () => {
       const range = getValidEditorSelection();
       if (!range) {
-        alert('본문에서 각주를 달 단어를 먼저 드래그(길게 눌러 선택)해 주세요.');
+        openAlertModal('선택 영역 필요', '본문에서 각주를 달 단어를 먼저 드래그(길게 눌러 선택)해 주세요.');
         return;
       }
       addFootnoteFromRange(range);
@@ -1218,7 +1401,7 @@
     document.getElementById('btnToolbarPage').onclick = () => {
       const range = getValidEditorSelection();
       if (!range) {
-        alert('본문에서 새 페이지로 만들 단어를 먼저 드래그(길게 눌러 선택)해 주세요.');
+        openAlertModal('선택 영역 필요', '본문에서 새 페이지로 만들 단어를 먼저 드래그(길게 눌러 선택)해 주세요.');
         return;
       }
       createPageFromRange(range);
@@ -1244,8 +1427,11 @@
         document.getElementById('ctxRemoveLink').onclick = () => {
           hideAllMenus();
           const tId = targetLinkEl.dataset.targetId;
-          deleteItems([tId]);
-          openNote(activeNoteId, false);
+          openConfirmModal('페이지 삭제', buildDeleteConfirmMessage([tId]), () => {
+            deleteItems([tId]);
+            openNote(activeNoteId, false);
+            commitImmediateSnapshot();
+          });
         };
         return;
       }
@@ -1299,8 +1485,11 @@
         document.getElementById('expMove').onclick = () => { hideAllMenus(); openMoveModal(); };
         document.getElementById('expDelete').onclick = () => {
           hideAllMenus();
-          deleteItems([...selectedIds]);
-          renderExplorer();
+          const ids = [...selectedIds];
+          openConfirmModal('삭제 확인', buildDeleteConfirmMessage(ids), () => {
+            deleteItems(ids);
+            renderExplorer();
+          });
         };
       } else {
         menu.innerHTML = `
@@ -1330,6 +1519,41 @@
       tooltipEl.style.display = 'none';
     }
     window.addEventListener('click', hideAllMenus);
+
+    // 커스텀 확인(삭제 경고) 모달
+    function openConfirmModal(title, message, onConfirm) {
+      const bd = document.getElementById('modalBackdrop');
+      const box = document.getElementById('modalBox');
+      box.innerHTML = `
+        <div class="modal-title">⚠️ ${escapeHtml(title)}</div>
+        <div class="modal-desc">${escapeHtml(message).replace(/\n/g, '<br>')}</div>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="mCancel">취소</button>
+          <button type="button" class="btn btn-danger" id="mConfirmDel">삭제</button>
+        </div>
+      `;
+      bd.style.display = 'flex';
+      document.getElementById('mCancel').onclick = () => { bd.style.display = 'none'; };
+      document.getElementById('mConfirmDel').onclick = () => {
+        bd.style.display = 'none';
+        onConfirm();
+      };
+    }
+
+    // 커스텀 알림 모달
+    function openAlertModal(title, message) {
+      const bd = document.getElementById('modalBackdrop');
+      const box = document.getElementById('modalBox');
+      box.innerHTML = `
+        <div class="modal-title">${escapeHtml(title)}</div>
+        <div class="modal-desc">${escapeHtml(message).replace(/\n/g, '<br>')}</div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-primary" id="mAlertOk">확인</button>
+        </div>
+      `;
+      bd.style.display = 'flex';
+      document.getElementById('mAlertOk').onclick = () => { bd.style.display = 'none'; };
+    }
 
     function openPromptModal(title, defaultVal, onConfirm) {
       const bd = document.getElementById('modalBackdrop');
@@ -1438,8 +1662,12 @@
     document.getElementById('btnNewNote').onclick = () => createNewNote();
     document.getElementById('btnMoveSelected').onclick = openMoveModal;
     document.getElementById('btnDeleteSelected').onclick = () => {
-      deleteItems([...selectedIds]);
-      renderExplorer();
+      const ids = [...selectedIds];
+      if (ids.length === 0) return;
+      openConfirmModal('삭제 확인', buildDeleteConfirmMessage(ids), () => {
+        deleteItems(ids);
+        renderExplorer();
+      });
     };
     document.getElementById('selectAllChk').onchange = e => {
       const children = state.items.filter(i => i.parentId === state.currentFolderId);
@@ -1483,10 +1711,12 @@
     document.getElementById('btnDeleteCurrentNote').onclick = () => {
       if (!activeNoteId) return;
       const delId = activeNoteId;
-      activeNoteId = null;
-      noteHistory = [];
-      deleteItems([delId]);
-      renderExplorer();
+      openConfirmModal('페이지 삭제', buildDeleteConfirmMessage([delId]), () => {
+        activeNoteId = null;
+        noteHistory = [];
+        deleteItems([delId]);
+        renderExplorer();
+      });
     };
 
     initStorage();
